@@ -70,11 +70,13 @@ function renderGame() {
 
   const stage = $("#stage");
   if (s.status === "lobby") {
+    const pickedCount = s.participants.filter(p => p.teamId).length;
     stage.innerHTML = `<h2>Lobby — pick your team</h2>
-      <p class="muted">Share code <b>${s.code}</b>. ${s.participants.length} player(s) in: ${s.participants.map(p => esc(p.name) + (p.isHost ? " (host)" : "")).join(", ")}. Unclaimed teams become bots.</p>
+      <p class="muted">Share code <b>${s.code}</b>. ${s.participants.length} player(s) in: ${s.participants.map(p => esc(p.name) + (p.isHost ? " (host)" : "") + (p.teamId ? " · " + p.teamId : " · picking…")).join(", ")}.</p>
+      <p class="muted">👥 Friends-only room — <b>no AI/bots</b>. Only teams picked by people in this room will play; unpicked teams sit out. Need at least 2 players with teams picked to start (${pickedCount} ready).</p>
       <div class="grid">${s.teams.map(t => `<button data-pick="${t.id}" class="teamBtn ${t.id === s.you.teamId ? "sel" : ""}" ${t.taken && t.id !== s.you.teamId ? "disabled" : ""}>
         <span class="dot" style="background:${t.color}"></span><b>${t.id}</b><br><small>${esc(t.name)}${t.ownerName ? " — " + esc(t.ownerName) : ""}</small></button>`).join("")}</div>
-      ${s.you.isHost ? `<div class="row big"><button id="startBtn" class="primary">🔨 Start auction</button></div>` : `<p class="muted">Waiting for the host to start…</p>`}`;
+      ${s.you.isHost ? `<div class="row big"><button id="startBtn" class="primary" ${pickedCount < 2 ? "disabled" : ""}>🔨 Start auction${pickedCount < 2 ? " (waiting for a friend…)" : ""}</button></div>` : `<p class="muted">Waiting for the host to start…</p>`}`;
     document.querySelectorAll("[data-pick]").forEach(b => b.onclick = () => act({ action: "pick", teamId: b.dataset.pick }));
     const sb = $("#startBtn"); if (sb) sb.onclick = () => act({ action: "start" });
   } else if (s.status === "done") {
@@ -87,6 +89,7 @@ function renderGame() {
     const pct = Math.min(100, left / 150);
     const iLead = c.leaderTeamId === s.you.teamId;
     const iPassed = me && me.passed;
+    const iBlocked = me && (c.blocked || []).includes(me.id);
     stage.innerHTML = `
       <div class="muted">Now auctioning · ${esc(p.r)} · ${esc(p.c)}${p.c !== s.home ? " (overseas)" : ""} · rating ${p.s} · base ${fmt(p.b, s.currency)}</div>
       <div class="playerName">${esc(p.n)}</div>
@@ -95,9 +98,9 @@ function renderGame() {
       <span class="muted">(${(left / 1000).toFixed(0)}s)</span></p>
       ${me ? `<p>Your team <b>${me.id}</b> · purse <b>${fmt(me.purse, s.currency)}</b> · squad ${me.squad.length}/${s.rules.squadMax} · overseas ${me.overseas}/${s.rules.overseasMax}</p>` : ""}
       <div class="row big">
-        <button id="bidBtn" class="primary" ${iLead || s.status !== "live" ? "disabled" : ""}>Bid ${fmt(c.nextBid, s.currency)}</button>
-        <button id="jumpBtn" ${iLead || s.status !== "live" ? "disabled" : ""}>Jump bid ${fmt(c.nextBid + c.increment * 4, s.currency)}</button>
-        <button id="passBtn" ${iPassed || iLead ? "disabled" : ""}>${iPassed ? "Passed" : "Pass"}</button>
+        <button id="bidBtn" class="primary" ${iLead || iPassed || iBlocked || s.status !== "live" ? "disabled" : ""}>Bid ${fmt(c.nextBid, s.currency)}</button>
+        <button id="jumpBtn" ${iLead || iPassed || iBlocked || s.status !== "live" ? "disabled" : ""}>Jump bid ${fmt(c.nextBid + c.increment * 4, s.currency)}</button>
+        <button id="passBtn" ${iPassed || iLead ? "disabled" : ""}>${iBlocked ? "Can't bid on this player" : iPassed ? "Passed" : "Pass"}</button>
       </div>
       ${s.status === "paused" ? `<p class="muted">⏸ Paused by host</p>` : ""}`;
     $("#bidBtn").onclick = () => act({ action: "bid", amount: c.nextBid });
@@ -107,10 +110,12 @@ function renderGame() {
     stage.innerHTML = `<p class="muted">Next player coming up…</p>`;
   }
 
-  $("#teamsPanel").innerHTML = `<h3>Teams</h3><table><tr><th>Team</th><th>Purse</th><th>Squad</th><th>OS</th></tr>
-    ${s.teams.map(t => `<tr><td><span class="dot" style="background:${t.color}"></span><b>${t.id}</b> ${t.id === s.you.teamId ? `<span class="badge you">you</span>` : t.isBot ? `<span class="badge bot">bot</span>` : t.ownerName ? `<span class="badge">${esc(t.ownerName)}</span>` : ""}${t.passed ? " · passed" : ""}</td><td>${fmt(t.purse, s.currency)}</td><td>${t.squad.length}</td><td>${t.overseas}</td></tr>`).join("")}</table>`;
+  const shownTeams = s.solo ? s.teams : s.teams.filter(t => t.active);
+  $("#teamsPanel").innerHTML = `<h3>${s.solo ? "Teams" : "Playing teams (friends only)"}</h3><table><tr><th>Team</th><th>Purse</th><th>Squad</th><th>OS</th></tr>
+    ${shownTeams.map(t => `<tr><td><span class="dot" style="background:${t.color}"></span><b>${t.id}</b> ${t.id === s.you.teamId ? `<span class="badge you">you</span>` : t.isBot ? `<span class="badge bot">bot</span>` : t.ownerName ? `<span class="badge">${esc(t.ownerName)}</span>` : ""}${t.passed ? " · passed" : ""}</td><td>${fmt(t.purse, s.currency)}</td><td>${t.squad.length}</td><td>${t.overseas}</td></tr>`).join("") || `<tr><td colspan="4" class="muted">No teams picked yet</td></tr>`}</table>
+    ${!s.solo && s.status !== "lobby" ? `<p class="muted">Unpicked teams are not playing — no AI in this room.</p>` : ""}`;
   $("#log").innerHTML = s.log.map(l => `<li>${esc(l.msg)}</li>`).join("");
-  $("#squads").innerHTML = `<h3>Squads</h3><div class="squadGrid">${s.teams.map(t =>
+  $("#squads").innerHTML = `<h3>Squads</h3><div class="squadGrid">${shownTeams.map(t =>
     `<div><b><span class="dot" style="background:${t.color}"></span>${t.id}</b> <span class="muted">${t.squad.length} players</span>
      <ul>${t.squad.map(x => `<li>${esc(x.n)} <span class="muted">${x.retained ? "(retained)" : fmt(x.price, s.currency)}</span></li>`).join("") || "<li class='muted'>No players yet</li>"}</ul></div>`).join("")}</div>`;
 }

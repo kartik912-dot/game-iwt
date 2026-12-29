@@ -96,6 +96,11 @@ function canBid(room, team, player, amount) {
   return null;
 }
 function log(room, msg) { room.log.unshift({ t: Date.now(), msg }); room.log = room.log.slice(0, 60); }
+// Teams actually in the auction. Solo: every team (you + bots). Multiplayer
+// room: ONLY teams picked by humans who joined — no AI, unselected teams
+// never bid and never receive players.
+function activeTeams(room) { return room.solo ? room.teams : room.teams.filter(t => t.ownerId); }
+function isActive(room, team) { return room.solo || !!team.ownerId; }
 
 function newRoom(leagueId, format, hostName, solo) {
   const league = LEAGUES[leagueId]; if (!league) throw new Error("Unknown league");
@@ -135,9 +140,18 @@ function pickTeam(room, participant, teamId) {
 }
 function startAuction(room) {
   if (room.status !== "lobby") return;
-  for (const t of room.teams) if (!t.ownerId) { t.isBot = true; t.ownerName = t.id + " Bot"; }
+  if (room.solo) {
+    for (const t of room.teams) if (!t.ownerId) { t.isBot = true; t.ownerName = t.id + " Bot"; }
+  } else {
+    const picked = room.participants.filter(p => p.teamId);
+    if (picked.length < 2)
+      throw new Error("Wait for at least one friend to join and pick a team — rooms are friends-only, no AI. Or use Play solo vs bots.");
+    for (const t of room.teams) { t.isBot = false; if (!t.ownerId) t.ownerName = null; }
+  }
   room.status = "live";
-  log(room, "Auction started — " + room.queue.length + " players in the pool.");
+  const active = activeTeams(room);
+  log(room, "Auction started — " + room.queue.length + " players in the pool. " +
+    (room.solo ? "You vs bots." : "Friends only, no AI: " + active.map(t => t.id).join(" vs ") + "."));
   nextLot(room);
 }
 function nextLot(room) {
@@ -145,9 +159,12 @@ function nextLot(room) {
   while (room.queue.length) {
     const name = room.queue.shift();
     const player = room.league.players.find(p => p.n === name);
-    const eligible = room.teams.some(t => !canBid(room, t, player, player.b));
+    const eligible = activeTeams(room).some(t => !canBid(room, t, player, player.b));
     if (!eligible) { room.unsold.push(name); continue; }
-    room.current = { player, bid: 0, leaderTeamId: null, passed: [], endsAt: Date.now() + LOT_MS, startedAt: Date.now() };
+    // Teams that cannot bid on this lot at all (squad full / overseas full /
+    // purse) count as auto-passed, so the lot can close promptly.
+    const blocked = activeTeams(room).filter(t => canBid(room, t, player, player.b)).map(t => t.id);
+    room.current = { player, bid: 0, leaderTeamId: null, passed: [...blocked], blocked, endsAt: Date.now() + LOT_MS, startedAt: Date.now() };
     room.botNextAt = Date.now() + 900 + Math.random() * 900;
     log(room, "Now auctioning: " + player.n + " (" + player.r + ", " + player.c + ")");
     return;
@@ -162,6 +179,8 @@ function nextLot(room) {
 }
 function placeBid(room, team, amount) {
   const cur = room.current; if (!cur || room.status !== "live") throw new Error("No live lot");
+  if (!isActive(room, team)) throw new Error(team.id + " is not playing in this room");
+  if (!room.solo && team.isBot) throw new Error("AI does not play in multiplayer rooms");
   if (cur.leaderTeamId === team.id) throw new Error("You already lead this lot");
   const min = cur.bid === 0 ? cur.player.b : cur.bid + increment(room.league, cur.bid);
   if (!Number.isFinite(amount) || amount < min) throw new Error("Bid at least " + min);
@@ -171,19 +190,25 @@ function placeBid(room, team, amount) {
   cur.endsAt = Math.max(cur.endsAt, Date.now() + EXTEND_MS);
   room.botNextAt = Date.now() + 800 + Math.random() * 1400;
   log(room, team.id + " bid " + fmt(room, amount) + " for " + cur.player.n);
+  maybeCloseEarly(room); // everyone else passed/blocked -> sold now, no timer wait
 }
 function passLot(room, team) {
   const cur = room.current; if (!cur) return;
+  if (!isActive(room, team)) return;
+  if (cur.leaderTeamId === team.id) return; // leader cannot pass their own lot
   if (!cur.passed.includes(team.id)) cur.passed.push(team.id);
   log(room, team.id + " passed on " + cur.player.n);
   maybeCloseEarly(room);
 }
 function maybeCloseEarly(room) {
-  const cur = room.current; if (!cur) return;
-  const active = room.teams.filter(t => !cur.passed.includes(t.id) && t.id !== cur.leaderTeamId);
-  const humansActive = active.some(t => !t.isBot);
-  if (!humansActive && cur.leaderTeamId) cur.endsAt = Math.min(cur.endsAt, Date.now() + 2500);
-  if (active.length === 0) closeLot(room);
+  const cur = room.current; if (!cur || room.status !== "live") return;
+  const next = cur.bid === 0 ? cur.player.b : cur.bid + increment(room.league, cur.bid);
+  // Active teams that could still outbid / open bidding on this lot.
+  const contenders = activeTeams(room).filter(t =>
+    t.id !== cur.leaderTeamId && !cur.passed.includes(t.id) && !canBid(room, t, cur.player, next));
+  if (contenders.length === 0) return closeLot(room);
+  if (room.solo && cur.leaderTeamId && !contenders.some(t => !t.isBot))
+    cur.endsAt = Math.min(cur.endsAt, Date.now() + 2500); // solo: don't make the human wait on bots
 }
 function closeLot(room) {
   const cur = room.current; if (!cur) return;
@@ -203,6 +228,7 @@ function botTick(room) {
   const cur = room.current; if (!cur || room.status !== "live") return;
   const now = Date.now();
   if (now >= cur.endsAt) return closeLot(room);
+  if (!room.solo) return; // multiplayer rooms: humans only, AI never bids
   if (now < room.botNextAt) return;
   room.botNextAt = now + 700 + Math.random() * 1300;
   const p = cur.player;
@@ -232,7 +258,7 @@ function fmt(room, amt) {
   return "A$" + amt.toLocaleString("en-AU");
 }
 function standings(room) {
-  return room.teams.map(t => ({
+  return activeTeams(room).map(t => ({
     teamId: t.id, score: Math.round(t.squad.reduce((a, s) => a + s.s, 0) + t.purse / (room.league.currency === "inr" ? 100 : 100000)),
     squadSize: t.squad.length, purse: t.purse
   })).sort((a, b) => b.score - a.score);
@@ -241,18 +267,19 @@ function publicState(room, participant) {
   botTick(room);
   const cur = room.current;
   return {
-    code: room.code, leagueId: room.leagueId, leagueName: room.league.name, leagueFull: room.league.full,
+    code: room.code, solo: !!room.solo, leagueId: room.leagueId, leagueName: room.league.name, leagueFull: room.league.full,
     leagueNote: room.league.note, format: room.format, status: room.status, round: room.round,
     rules: room.rules, currency: room.league.currency, home: room.league.home,
     queueLeft: room.queue.length, unsoldCount: room.unsold.length,
     participants: room.participants.map(p => ({ id: p.id, name: p.name, teamId: p.teamId, isHost: p.id === room.hostId })),
     teams: room.teams.map(t => ({
-      id: t.id, name: t.name, color: t.color, ownerName: t.ownerName, isBot: t.isBot,
+      id: t.id, name: t.name, color: t.color, ownerName: t.ownerName, isBot: room.solo && t.isBot, active: isActive(room, t),
       taken: !!t.ownerId, purse: t.purse, squad: t.squad,
       overseas: overseasCount(room, t), passed: cur ? cur.passed.includes(t.id) : false
     })),
     current: cur ? {
       player: cur.player, bid: cur.bid, leaderTeamId: cur.leaderTeamId, endsAt: cur.endsAt,
+      passed: cur.passed, blocked: cur.blocked || [],
       nextBid: cur.bid === 0 ? cur.player.b : cur.bid + increment(room.league, cur.bid),
       increment: increment(room.league, Math.max(cur.bid, cur.player.b))
     } : null,

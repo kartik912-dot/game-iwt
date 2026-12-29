@@ -1,6 +1,6 @@
 # 🏏 Cricket Auction Game
 
-Multiplayer cricket auction game with bots — built for live classroom play.
+Multiplayer cricket auction game — friends-only rooms (no AI), or solo vs bots. Built for live classroom play.
 
 **▶ Live game:** https://game-iwt.vercel.app
 
@@ -25,8 +25,10 @@ of their real salary caps and squad limits.
 
 1. Open the live link, enter your name, pick a league (and Mega/Mini for IPL) and your team.
 2. **Solo:** "Play solo vs bots" starts instantly.
-3. **With friends/class:** "Create room" → share the 6-letter room code or invite link.
-   Everyone joins, picks a different team, the host starts, bots fill the rest.
+3. **With friends/class:** "Create friends-only room" → share the 6-letter room code or invite link.
+   Everyone joins and picks a different team; the host starts once at least 2 players
+   have picked. **No AI/bots in rooms** — the auction happens only between the teams
+   picked by people in the room; unpicked teams sit out and get no players.
 4. Bid with the Bid / Jump bid buttons before the hammer timer runs out, or Pass.
    Host can pause/resume/end.
 

@@ -4,13 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Cricket Auction Game — IPL · WPL · BBL · WBBL</title>
-<meta name="description" content="Multiplayer cricket auction game with bots: IPL mega & mini, WPL, BBL and WBBL. Create a room, invite friends, pick your team and bid live.">
+<meta name="description" content="Multiplayer cricket auction game: IPL mega & mini, WPL, BBL and WBBL. Create a room, invite friends, pick your team and bid live.">
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
 <header>
   <h1>🏏 Cricket Auction Game</h1>
-  <p>IPL Mega &amp; Mini · WPL · BBL · WBBL — multiplayer rooms + bots</p>
+  <p>IPL Mega &amp; Mini · WPL · BBL · WBBL — friends-only rooms, or solo vs bots</p>
 </header>
 
 <main id="home">
@@ -27,7 +27,7 @@
     <div id="teams" class="grid"></div>
     <div class="row big">
       <button id="solo" class="primary">▶ Play solo vs bots</button>
-      <button id="create" class="primary alt">👥 Create room &amp; invite friends</button>
+      <button id="create" class="primary alt">👥 Create friends-only room (no AI)</button>
     </div>
     <hr>
     <h2>Join a friend's room</h2>
@@ -35,7 +35,7 @@
       <input id="joinCode" placeholder="6-letter room code" maxlength="6" style="text-transform:uppercase">
       <button id="join" class="primary">Join room</button>
     </div>
-    <p class="muted">In a room, everyone picks a different team, the host starts, and bots fill the rest. Share the room code (or the invite link) with your class.</p>
+    <p class="muted">In a room, only the friends who join play — <b>no AI/bots</b>. Everyone picks a different team, the host starts (minimum 2 players), and the auction happens only between the picked teams. Unpicked teams sit out. Want bots? Use Play solo vs bots. Share the room code (or the invite link) with your class.</p>
     <p id="homeErr" class="err"></p>
   </section>
 </main>
