@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cricket Auction Game — IPL · WPL · BBL · WBBL</title>
+<meta name="description" content="Multiplayer cricket auction game with bots: IPL mega & mini, WPL, BBL and WBBL. Create a room, invite friends, pick your team and bid live.">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header>
+  <h1>🏏 Cricket Auction Game</h1>
+  <p>IPL Mega &amp; Mini · WPL · BBL · WBBL — multiplayer rooms + bots</p>
+</header>
+
+<main id="home">
+  <section class="card">
+    <label>Your name <input id="name" placeholder="e.g. Kartikey" maxlength="24"></label>
+    <h2>1. Pick a league</h2>
+    <div id="leagues" class="grid"></div>
+    <div id="formatRow" class="row hidden">
+      <button data-format="mega" class="chip sel">IPL Mega Auction</button>
+      <button data-format="mini" class="chip">IPL Mini Auction</button>
+    </div>
+    <p id="leagueNote" class="muted"></p>
+    <h2>2. Pick your team</h2>
+    <div id="teams" class="grid"></div>
+    <div class="row big">
+      <button id="solo" class="primary">▶ Play solo vs bots</button>
+      <button id="create" class="primary alt">👥 Create room &amp; invite friends</button>
+    </div>
+    <hr>
+    <h2>Join a friend's room</h2>
+    <div class="row">
+      <input id="joinCode" placeholder="6-letter room code" maxlength="6" style="text-transform:uppercase">
+      <button id="join" class="primary">Join room</button>
+    </div>
+    <p class="muted">In a room, everyone picks a different team, the host starts, and bots fill the rest. Share the room code (or the invite link) with your class.</p>
+    <p id="homeErr" class="err"></p>
+  </section>
+</main>
+
+<main id="game" class="hidden">
+  <section class="card" id="roomBar"></section>
+  <div class="layout">
+    <section class="card" id="stage"></section>
+    <aside>
+      <section class="card" id="teamsPanel"></section>
+      <section class="card"><h3>Auction log</h3><ul id="log"></ul></section>
+    </aside>
+  </div>
+  <section class="card" id="squads"></section>
+</main>
+
+<footer><p class="muted">Fan-made classroom game. BBL/WBBL use auction adaptations of their real salary caps. Rooms are in-memory and reset if the server restarts.</p></footer>
+<script src="data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
