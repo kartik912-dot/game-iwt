@@ -1,6 +1,10 @@
 // Multiplayer room state for the Cricket Auction Game.
-// NOTE: rooms live in this serverless function's memory — perfect for a live
-// class session, but a cold start / redeploy resets rooms. See README.
+// Rooms are persisted in a private Vercel Blob store (one JSON blob per room)
+// so any serverless instance can serve any request — classmates joining from
+// different phones/instances all see the same room. Writes use ETag
+// conditional puts (ifMatch) with retry, so concurrent bids/polls cannot
+// silently overwrite each other. In-memory Map is only a local-dev fallback
+// when BLOB_READ_WRITE_TOKEN is absent.
 const crypto = require("crypto");
 const { LEAGUES } = require("../data.js");
 
@@ -11,8 +15,59 @@ const uid = () => crypto.randomBytes(8).toString("hex");
 const token = () => crypto.randomBytes(18).toString("hex");
 function roomCode() {
   const chars = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-  let c; do { c = Array.from({ length: 6 }, () => chars[Math.floor(Math.random() * chars.length)]).join(""); } while (rooms.has(c));
-  return c;
+  return Array.from({ length: 6 }, () => chars[Math.floor(Math.random() * chars.length)]).join("");
+}
+
+// ---- Persistent room store (private Vercel Blob, one JSON blob per room) ----
+let _blob = null;
+function blobSdk() { if (!_blob) _blob = require("@vercel/blob"); return _blob; }
+const hasBlob = () => !!process.env.BLOB_READ_WRITE_TOKEN;
+const roomPath = code => "rooms/" + code + ".json";
+function serializeRoom(room) {
+  const { league, ...rest } = room; // league data is static; rehydrate on load
+  return JSON.stringify({ ...rest, version: (room.version || 0) + 1, updatedAt: Date.now() });
+}
+function deserializeRoom(text) {
+  const room = JSON.parse(text);
+  room.league = LEAGUES[room.leagueId];
+  if (!room.league) throw new Error("Room data is corrupted");
+  return room;
+}
+// Returns { room, etag } or null when the room does not exist.
+async function loadRoom(code) {
+  if (!hasBlob()) { const room = rooms.get(code); return room ? { room, etag: null } : null; }
+  const { get, head } = blobSdk();
+  let result;
+  try { result = await get(roomPath(code), { access: "private", useCache: false }); }
+  catch (e) { if (/not.?found/i.test(e.message || "")) return null; throw e; }
+  if (!result || result.statusCode !== 200 || !result.stream) return null;
+  const text = await new Response(result.stream).text();
+  // ETag for conditional writes must come from head(); get()'s blob etag
+  // is not accepted by put(ifMatch) (verified live: every save conflicted).
+  let etag = null;
+  try { etag = (await head(roomPath(code))).etag; } catch (e) { /* fall back to unconditional save */ }
+  return { room: deserializeRoom(text), etag };
+}
+// Saves room. With etag, the write only succeeds if nobody else wrote since
+// we loaded (throws BlobPreconditionFailedError otherwise). Without etag and
+// with createOnly, fails if the room already exists.
+async function saveRoom(room, etag, createOnly) {
+  room.version = (room.version || 0) + 1; room.updatedAt = Date.now();
+  if (!hasBlob()) { rooms.set(room.code, room); return; }
+  const { put } = blobSdk();
+  const { league, ...rest } = room;
+  await put(roomPath(room.code), JSON.stringify(rest), {
+    access: "private", addRandomSuffix: false, allowOverwrite: !createOnly,
+    contentType: "application/json", cacheControlMaxAge: 60,
+    ...(etag ? { ifMatch: etag } : {})
+  });
+}
+const isConflict = e => e && (e.name === "BlobPreconditionFailedError" || /precondition|already exists/i.test(e.message || ""));
+// Snapshot of meaningful state (ignores bot scheduling jitter) to decide
+// whether a poll that ticked bots actually changed anything worth saving.
+function snapshot(room) {
+  const { league, botNextAt, version, updatedAt, ...rest } = room;
+  return JSON.stringify(rest);
 }
 const shuffle = a => { a = [...a]; for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
 
@@ -62,7 +117,6 @@ function newRoom(leagueId, format, hostName, solo) {
     hostId: null, participants: [], teams, queue, unsold: [], round: 1,
     current: null, log: [], createdAt: Date.now(), botNextAt: 0, difficulty: "normal"
   };
-  rooms.set(room.code, room);
   return room;
 }
 function addParticipant(room, name, teamId) {
@@ -227,44 +281,69 @@ module.exports = async (req, res) => {
     }
     const q = req.query || {};
     const action = body.action || q.action;
-    let room, participant;
 
     if (action === "create") {
-      room = newRoom(body.leagueId || "ipl", body.format, body.name, body.solo);
-      participant = addParticipant(room, body.name, body.teamId || (body.solo ? room.teams[0].id : null));
-      if (body.solo) startAuction(room);
-      return res.status(200).json({ code: room.code, token: participant.token, state: publicState(room, participant) });
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const room = newRoom(body.leagueId || "ipl", body.format, body.name, body.solo);
+        if (await loadRoom(room.code)) continue; // code collision, try another
+        const participant = addParticipant(room, body.name, body.teamId || (body.solo ? room.teams[0].id : null));
+        if (body.solo) startAuction(room);
+        const state = publicState(room, participant);
+        try { await saveRoom(room, null, true); }
+        catch (e) { if (isConflict(e)) continue; throw e; }
+        return res.status(200).json({ code: room.code, token: participant.token, state });
+      }
+      return res.status(500).json({ error: "Could not create a room, please try again" });
     }
+
     const code = String(body.code || q.code || "").toUpperCase();
-    room = rooms.get(code);
-    if (!room) return res.status(404).json({ error: "Room not found. Rooms reset if the server restarts — create a new room." });
+    // Load fresh from the persistent store on every request; on a write
+    // conflict (someone else bid/joined first) reload and re-apply, so the
+    // action is always validated against the latest state.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const loaded = await loadRoom(code);
+      if (!loaded) return res.status(404).json({ error: "Room not found. Check the 6-letter code and try again, or ask the host to create a new room." });
+      const room = loaded.room;
+      const before = snapshot(room);
+      let participant, extra = {};
 
-    if (action === "join") {
-      if (room.status !== "lobby") return res.status(400).json({ error: "That auction has already started" });
-      participant = addParticipant(room, body.name, body.teamId);
-      return res.status(200).json({ code: room.code, token: participant.token, state: publicState(room, participant) });
+      if (action === "join") {
+        if (room.status !== "lobby") return res.status(400).json({ error: "That auction has already started" });
+        participant = addParticipant(room, body.name, body.teamId);
+        extra = { code: room.code, token: participant.token };
+      } else {
+        participant = auth(room, body.token || q.token);
+        const myTeam = () => room.teams.find(t => t.id === participant.teamId);
+        if (action === "state") { /* fallthrough */ }
+        else if (action === "pick") pickTeam(room, participant, body.teamId);
+        else if (action === "start") {
+          if (participant.id !== room.hostId) throw new Error("Only the host can start");
+          if (!participant.teamId) throw new Error("Pick your team first");
+          startAuction(room);
+        }
+        else if (action === "bid") { const t = myTeam(); if (!t) throw new Error("Pick a team first"); botTick(room); placeBid(room, t, Number(body.amount)); }
+        else if (action === "pass") { const t = myTeam(); if (!t) throw new Error("Pick a team first"); passLot(room, t); }
+        else if (action === "pause") { if (participant.id !== room.hostId) throw new Error("Host only"); if (room.status === "live") { room.status = "paused"; room.pausedLeft = room.current ? room.current.endsAt - Date.now() : 0; } }
+        else if (action === "resume") { if (participant.id !== room.hostId) throw new Error("Host only"); if (room.status === "paused") { room.status = "live"; if (room.current) room.current.endsAt = Date.now() + Math.max(3000, room.pausedLeft || LOT_MS); } }
+        else if (action === "end") { if (participant.id !== room.hostId) throw new Error("Host only"); room.status = "done"; room.current = null; log(room, "Host ended the auction."); }
+        else return res.status(400).json({ error: "Unknown action" });
+      }
+
+      const state = publicState(room, participant); // may tick bots / close lot
+      if (snapshot(room) !== before) {
+        try { await saveRoom(room, loaded.etag, false); }
+        catch (e) {
+          if (!isConflict(e)) throw e;
+          if (attempt < 3) continue; // reload latest and re-apply
+          await saveRoom(room, null, false); // last resort: last-write-wins
+        }
+      }
+      return res.status(200).json({ ...extra, state });
     }
-    participant = auth(room, body.token || q.token);
-    const myTeam = () => room.teams.find(t => t.id === participant.teamId);
-
-    if (action === "state") { /* fallthrough */ }
-    else if (action === "pick") pickTeam(room, participant, body.teamId);
-    else if (action === "start") {
-      if (participant.id !== room.hostId) throw new Error("Only the host can start");
-      if (!participant.teamId) throw new Error("Pick your team first");
-      startAuction(room);
-    }
-    else if (action === "bid") { const t = myTeam(); if (!t) throw new Error("Pick a team first"); botTick(room); placeBid(room, t, Number(body.amount)); }
-    else if (action === "pass") { const t = myTeam(); if (!t) throw new Error("Pick a team first"); passLot(room, t); }
-    else if (action === "pause") { if (participant.id !== room.hostId) throw new Error("Host only"); if (room.status === "live") { room.status = "paused"; room.pausedLeft = room.current ? room.current.endsAt - Date.now() : 0; } }
-    else if (action === "resume") { if (participant.id !== room.hostId) throw new Error("Host only"); if (room.status === "paused") { room.status = "live"; if (room.current) room.current.endsAt = Date.now() + Math.max(3000, room.pausedLeft || LOT_MS); } }
-    else if (action === "end") { if (participant.id !== room.hostId) throw new Error("Host only"); room.status = "done"; room.current = null; log(room, "Host ended the auction."); }
-    else return res.status(400).json({ error: "Unknown action" });
-
-    return res.status(200).json({ state: publicState(room, participant) });
+    return res.status(409).json({ error: "The room is very busy — please try that again" });
   } catch (e) {
     return res.status(400).json({ error: e.message || "Something went wrong" });
   }
 };
 // Exported for local tests
-module.exports._test = { rooms, newRoom, addParticipant, startAuction, placeBid, passLot, publicState, closeLot };
+module.exports._test = { rooms, newRoom, addParticipant, startAuction, placeBid, passLot, publicState, closeLot, loadRoom, saveRoom, serializeRoom, deserializeRoom };

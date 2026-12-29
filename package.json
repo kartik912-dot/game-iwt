@@ -1,0 +1,9 @@
+{
+  "name": "game-iwt",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Multiplayer cricket auction game with bots (IPL, IPL Mini, WPL, BBL, WBBL)",
+  "dependencies": {
+    "@vercel/blob": "^3.0.1"
+  }
+}

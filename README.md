@@ -32,12 +32,14 @@ of their real salary caps and squad limits.
 
 ## Tech
 
-Vanilla HTML/CSS/JS front end + one Vercel serverless function (`api/game.js`)
-holding room state, with per-player secret tokens so nobody can bid as another team.
-No dependencies and no build step.
-
-> ⚠️ Rooms live in the serverless function's memory: perfect for a live class
-> session, but a cold start or redeploy resets active rooms. Just create a new room.
+Vanilla HTML/CSS/JS front end + one Vercel serverless function (`api/game.js`).
+Room state is persisted in a private Vercel Blob store (one JSON blob per room,
+ETag-conditional writes with retry), so classmates joining from different
+phones all reach the same room even across serverless instances and cold
+starts. Per-player secret tokens mean nobody can bid as another team.
+One dependency (`@vercel/blob`) and no build step; the function needs
+`BLOB_READ_WRITE_TOKEN` (created automatically when the Blob store is linked
+to the Vercel project). Without it, rooms fall back to in-memory for local dev.
 
 ## Run locally
 
