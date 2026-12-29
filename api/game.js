@@ -34,18 +34,26 @@ function deserializeRoom(text) {
   return room;
 }
 // Returns { room, etag } or null when the room does not exist.
+const roomCache = (global.__auctionRoomCache = global.__auctionRoomCache || new Map());
 async function loadRoom(code) {
   if (!hasBlob()) { const room = rooms.get(code); return room ? { room, etag: null } : null; }
   const { get, head } = blobSdk();
+  // Fast path for polls: one head() to check the ETag; if unchanged since we
+  // last loaded/saved this room on this instance, reuse the cached copy
+  // instead of downloading the whole room JSON again.
+  let etag = null;
+  try { etag = (await head(roomPath(code))).etag; } catch (e) { if (/not.?found/i.test(e.message || "")) return null; }
+  const cached = roomCache.get(code);
+  if (etag && cached && cached.etag === etag) {
+    const room = deserializeRoom(cached.text);
+    return { room, etag };
+  }
   let result;
   try { result = await get(roomPath(code), { access: "private", useCache: false }); }
   catch (e) { if (/not.?found/i.test(e.message || "")) return null; throw e; }
   if (!result || result.statusCode !== 200 || !result.stream) return null;
   const text = await new Response(result.stream).text();
-  // ETag for conditional writes must come from head(); get()'s blob etag
-  // is not accepted by put(ifMatch) (verified live: every save conflicted).
-  let etag = null;
-  try { etag = (await head(roomPath(code))).etag; } catch (e) { /* fall back to unconditional save */ }
+  if (etag) roomCache.set(code, { etag, text });
   return { room: deserializeRoom(text), etag };
 }
 // Saves room. With etag, the write only succeeds if nobody else wrote since
@@ -56,11 +64,13 @@ async function saveRoom(room, etag, createOnly) {
   if (!hasBlob()) { rooms.set(room.code, room); return; }
   const { put } = blobSdk();
   const { league, ...rest } = room;
-  await put(roomPath(room.code), JSON.stringify(rest), {
+  const putResult = await put(roomPath(room.code), JSON.stringify(rest), {
     access: "private", addRandomSuffix: false, allowOverwrite: !createOnly,
     contentType: "application/json", cacheControlMaxAge: 60,
     ...(etag ? { ifMatch: etag } : {})
   });
+  // Cache what we just wrote; its ETag comes from the put result when present.
+  try { roomCache.set(room.code, { etag: putResult && putResult.etag ? putResult.etag : null, text: JSON.stringify(rest) }); } catch (e) { roomCache.delete(room.code); }
 }
 const isConflict = e => e && (e.name === "BlobPreconditionFailedError" || /precondition|already exists/i.test(e.message || ""));
 // Snapshot of meaningful state (ignores bot scheduling jitter) to decide
@@ -96,6 +106,7 @@ function canBid(room, team, player, amount) {
   return null;
 }
 function log(room, msg) { room.log.unshift({ t: Date.now(), msg }); room.log = room.log.slice(0, 60); }
+function feed(room, entry) { room.bidFeed = room.bidFeed || []; room.bidFeed.unshift({ t: Date.now(), ...entry }); room.bidFeed = room.bidFeed.slice(0, 40); }
 // Teams actually in the auction. Solo: every team (you + bots). Multiplayer
 // room: ONLY teams picked by humans who joined — no AI, unselected teams
 // never bid and never receive players.
@@ -120,7 +131,7 @@ function newRoom(leagueId, format, hostName, solo) {
   const room = {
     code: roomCode(), league, leagueId, format, rules, status: "lobby", solo: !!solo,
     hostId: null, participants: [], teams, queue, unsold: [], round: 1,
-    current: null, log: [], createdAt: Date.now(), botNextAt: 0, difficulty: "normal"
+    current: null, log: [], bidFeed: [], lastResult: null, createdAt: Date.now(), botNextAt: 0, difficulty: "normal"
   };
   return room;
 }
@@ -189,7 +200,7 @@ function placeBid(room, team, amount) {
   cur.passed = cur.passed.filter(id => id !== team.id);
   cur.endsAt = Math.max(cur.endsAt, Date.now() + EXTEND_MS);
   room.botNextAt = Date.now() + 800 + Math.random() * 1400;
-  log(room, team.id + " bid " + fmt(room, amount) + " for " + cur.player.n);
+  log(room, team.id + " bid " + fmt(room, amount) + " for " + cur.player.n); feed(room, { type: "bid", teamId: team.id, amount, player: cur.player.n });
   maybeCloseEarly(room); // everyone else passed/blocked -> sold now, no timer wait
 }
 function passLot(room, team) {
@@ -197,7 +208,7 @@ function passLot(room, team) {
   if (!isActive(room, team)) return;
   if (cur.leaderTeamId === team.id) return; // leader cannot pass their own lot
   if (!cur.passed.includes(team.id)) cur.passed.push(team.id);
-  log(room, team.id + " passed on " + cur.player.n);
+  log(room, team.id + " passed on " + cur.player.n); feed(room, { type: "pass", teamId: team.id, player: cur.player.n });
   maybeCloseEarly(room);
 }
 function maybeCloseEarly(room) {
@@ -216,10 +227,10 @@ function closeLot(room) {
     const team = room.teams.find(t => t.id === cur.leaderTeamId);
     team.purse -= cur.bid;
     team.squad.push({ n: cur.player.n, r: cur.player.r, c: cur.player.c, s: cur.player.s, price: cur.bid, retained: false });
-    log(room, "SOLD: " + cur.player.n + " to " + team.id + " for " + fmt(room, cur.bid));
+    log(room, "SOLD: " + cur.player.n + " to " + team.id + " for " + fmt(room, cur.bid)); feed(room, { type: "sold", teamId: team.id, amount: cur.bid, player: cur.player.n }); room.lastResult = { type: "sold", teamId: team.id, amount: cur.bid, player: cur.player.n, t: Date.now() };
   } else {
     if (room.round === 1) room.unsold.push(cur.player.n);
-    log(room, "UNSOLD: " + cur.player.n);
+    log(room, "UNSOLD: " + cur.player.n); feed(room, { type: "unsold", player: cur.player.n }); room.lastResult = { type: "unsold", player: cur.player.n, t: Date.now() };
   }
   room.current = null;
   if (room.status === "live") nextLot(room);
@@ -283,7 +294,7 @@ function publicState(room, participant) {
       nextBid: cur.bid === 0 ? cur.player.b : cur.bid + increment(room.league, cur.bid),
       increment: increment(room.league, Math.max(cur.bid, cur.player.b))
     } : null,
-    log: room.log.slice(0, 30),
+    log: room.log.slice(0, 30), bidFeed: (room.bidFeed || []).slice(0, 25), lastResult: room.lastResult || null, version: room.version || 0,
     standings: room.status === "done" ? standings(room) : null,
     you: participant ? { id: participant.id, name: participant.name, teamId: participant.teamId, isHost: participant.id === room.hostId } : null,
     serverNow: Date.now()
